@@ -114,28 +114,27 @@ public abstract class AbstractKamuSMXmlDepoResolver implements TrustedRootCertif
      * Trusted certificate source'u gunceller
      */
     protected void updateTrustedCertificateSource() {
-        if (trustedCertificateSource == null) {
-            trustedCertificateSource = new CommonTrustedCertificateSource();
-        }
+        CommonTrustedCertificateSource newSource = new CommonTrustedCertificateSource();
         
         // KamuSM sertifikalarini ekle
         int kamusmCount = 0;
         for (CertificateToken token : trustedRootTokens.get()) {
-            trustedCertificateSource.addCertificate(token);
+            newSource.addCertificate(token);
             kamusmCount++;
         }
         logger.info("Added {} KamuSM root certificates to trusted source", kamusmCount);
         
         // Sertifika deposunu yukle (opsiyonel)
         if (config != null) {
-            loadCertificateStore();
+            loadCertificateStore(newSource);
         }
         
         // Custom root sertifika varsa yukle
         if (config != null && config.getCustomRootCertPath() != null && !config.getCustomRootCertPath().isEmpty()) {
-            loadCustomRootCertificates();
+            loadCustomRootCertificates(newSource);
         }
         
+        trustedCertificateSource = newSource;
         logger.info("Trusted certificate source updated with {} certificates", 
             trustedCertificateSource.getCertificates().size());
     }
@@ -143,7 +142,7 @@ public abstract class AbstractKamuSMXmlDepoResolver implements TrustedRootCertif
     /**
      * Sertifika deposunu yükler (opsiyonel)
      */
-    protected void loadCertificateStore() {
+    protected void loadCertificateStore(CommonTrustedCertificateSource targetSource) {
         if (config == null) {
             return;
         }
@@ -170,7 +169,7 @@ public abstract class AbstractKamuSMXmlDepoResolver implements TrustedRootCertif
                 String alias = aliases.nextElement();
                 if (keyStore.isCertificateEntry(alias)) {
                     X509Certificate cert = (X509Certificate) keyStore.getCertificate(alias);
-                    trustedCertificateSource.addCertificate(new CertificateToken(cert));
+                    targetSource.addCertificate(new CertificateToken(cert));
                     count++;
                 }
             }
@@ -186,7 +185,7 @@ public abstract class AbstractKamuSMXmlDepoResolver implements TrustedRootCertif
     /**
      * Özel root sertifikaları yükler
      */
-    protected void loadCustomRootCertificates() {
+    protected void loadCustomRootCertificates(CommonTrustedCertificateSource targetSource) {
         if (config == null) {
             return;
         }
@@ -200,7 +199,7 @@ public abstract class AbstractKamuSMXmlDepoResolver implements TrustedRootCertif
                 java.security.cert.CertificateFactory cf = 
                     java.security.cert.CertificateFactory.getInstance("X.509");
                 X509Certificate cert = (X509Certificate) cf.generateCertificate(is);
-                trustedCertificateSource.addCertificate(new CertificateToken(cert));
+                targetSource.addCertificate(new CertificateToken(cert));
                 logger.info("Loaded custom root certificate: {}", cert.getSubjectDN());
             }
             
