@@ -46,6 +46,8 @@ import java.util.*;
 public class AdvancedSignatureVerificationService {
 
     private static final Logger logger = LoggerFactory.getLogger(AdvancedSignatureVerificationService.class);
+    private static final int TRANSIENT_MAX_ATTEMPTS = 5;
+    private static final long TRANSIENT_RETRY_DELAY_MS = 700L;
 
     @Autowired
     private KamusmRootCertificateService rootCertificateService;
@@ -76,7 +78,6 @@ public class AdvancedSignatureVerificationService {
             if (filename != null && (filename.toLowerCase().endsWith(".xml") || filename.toLowerCase().endsWith(".xades"))) {
                 signedBytes = EcdsaSignatureConverter.convertEcdsaSignatures(signedBytes);
             }
-            DSSDocument document = new InMemoryDocument(signedBytes, filename);
 
             // Orijinal doküman varsa (detached signature için)
             List<DSSDocument> detachedContents = new ArrayList<>();
@@ -88,27 +89,74 @@ public class AdvancedSignatureVerificationService {
                 detachedContents.add(detachedContent);
             }
 
-            // Validator oluştur
-            SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(document);
+            for (int attempt = 1; attempt <= TRANSIENT_MAX_ATTEMPTS; attempt++) {
+                try {
+                    DSSDocument document = new InMemoryDocument(signedBytes, filename);
 
-            if (!detachedContents.isEmpty()) {
-                validator.setDetachedContents(detachedContents);
+                    // Validator oluştur
+                    SignedDocumentValidator validator = SignedDocumentValidator.fromDocument(document);
+
+                    if (!detachedContents.isEmpty()) {
+                        validator.setDetachedContents(detachedContents);
+                    }
+
+                    // Certificate verifier'ı ayarla
+                    CertificateVerifier certificateVerifier = createAdvancedCertificateVerifier();
+                    validator.setCertificateVerifier(certificateVerifier);
+
+                    // Doğrulama yap
+                    Reports reports = validator.validateDocument();
+
+                    // Sonuçları parse et
+                    VerificationResult result = parseAdvancedVerificationResult(reports, level);
+
+                    if (result.isValid()) {
+                        logger.info("Advanced signature verification completed. Valid: {}, Signatures: {}",
+                                result.isValid(), result.getSignatures().size());
+                        return result;
+                    }
+
+                    if (!isTransientResult(result) || attempt == TRANSIENT_MAX_ATTEMPTS) {
+                        if (isTransientResult(result)) {
+                            result.setStatus("RETRYABLE");
+                            result.addWarning("Geçici doğrulama problemi tespit edildi. Yeniden deneme önerilir.");
+                        }
+
+                        logger.info("Advanced signature verification completed. Valid: {}, Signatures: {}",
+                                result.isValid(), result.getSignatures().size());
+                        return result;
+                    }
+
+                    logger.warn("Geçici imza doğrulama hatası algılandı (deneme {}/{}). {} ms sonra tekrar denenecek.",
+                            attempt, TRANSIENT_MAX_ATTEMPTS, TRANSIENT_RETRY_DELAY_MS);
+                    sleepBeforeRetry();
+
+                } catch (Exception ex) {
+                    if (isTransientException(ex) && attempt < TRANSIENT_MAX_ATTEMPTS) {
+                        logger.warn("İmza doğrulamada geçici istisna oluştu (deneme {}/{}): {}",
+                                attempt, TRANSIENT_MAX_ATTEMPTS, ex.getMessage());
+                        sleepBeforeRetry();
+                        continue;
+                    }
+
+                    if (isTransientException(ex)) {
+                        VerificationResult retryableResult = new VerificationResult();
+                        retryableResult.setValid(false);
+                        retryableResult.setStatus("RETRYABLE");
+                        retryableResult.addWarning("Geçici doğrulama problemi nedeniyle işlem tamamlanamadı. Yeniden deneyin.");
+                        retryableResult.addError("Geçici doğrulama hatası: " + ex.getMessage());
+                        return retryableResult;
+                    }
+
+                    throw ex;
+                }
             }
 
-            // Certificate verifier'ı ayarla
-            CertificateVerifier certificateVerifier = createAdvancedCertificateVerifier();
-            validator.setCertificateVerifier(certificateVerifier);
-
-            // Doğrulama yap
-            Reports reports = validator.validateDocument();
-
-            // Sonuçları parse et
-            VerificationResult result = parseAdvancedVerificationResult(reports, level);
-
-            logger.info("Advanced signature verification completed. Valid: {}, Signatures: {}", 
-                    result.isValid(), result.getSignatures().size());
-            
-            return result;
+            VerificationResult fallback = new VerificationResult();
+            fallback.setValid(false);
+            fallback.setStatus("RETRYABLE");
+            fallback.addWarning("Geçici doğrulama problemi nedeniyle işlem tamamlanamadı. Yeniden deneyin.");
+            return fallback;
 
         } catch (Exception e) {
             logger.error("Advanced signature verification failed: {}", e.getMessage(), e);
@@ -131,22 +179,30 @@ public class AdvancedSignatureVerificationService {
 
         // Online validation aktifse OCSP ve CRL source'ları ekle
         if (config.isOnlineValidationEnabled()) {
+            CommonsDataLoader dataLoader = new CommonsDataLoader();
+            dataLoader.setTimeoutConnection(10000);
+            dataLoader.setTimeoutSocket(10000);
+
             // OCSP Source
             OnlineOCSPSource ocspSource = new OnlineOCSPSource();
-            // CommonsDataLoader dataLoader = new CommonsDataLoader();
-            // dataLoader.setTimeoutConnection(10000);
-            // dataLoader.setTimeoutSocket(10000);
-            // ocspSource.setDataLoader(dataLoader);
+            ocspSource.setDataLoader(dataLoader);
             verifier.setOcspSource(ocspSource);
 
             // CRL Source
             OnlineCRLSource crlSource = new OnlineCRLSource();
-            // crlSource.setDataLoader(dataLoader);
+            crlSource.setDataLoader(dataLoader);
             verifier.setCrlSource(crlSource);
 
             // AIA Source (sertifika zinciri için)
             DefaultAIASource aiaSource = new DefaultAIASource();
+            aiaSource.setDataLoader(dataLoader);
             verifier.setAIASource(aiaSource);
+
+            // Adjunct certificate source (ara sertifikalar için - KamuSM XML'den)
+            CertificateSource adjunctSource = rootCertificateService.getTrustedCertificateSource();
+            if (adjunctSource != null) {
+                verifier.addAdjunctCertSources(adjunctSource);
+            }
 
             logger.info("Online validation enabled: OCSP and CRL sources configured");
         } else {
@@ -373,6 +429,25 @@ public class AdvancedSignatureVerificationService {
         certInfo.setRevoked(isRevoked);
         certInfo.setExpired(isExpired);
 
+        // Public key bilgileri - sertifikanın binary'sinden parse ederek alınır
+        try {
+            byte[] certBinaries = certWrapper.getBinaries();
+            if (certBinaries != null) {
+                java.security.cert.CertificateFactory cf = java.security.cert.CertificateFactory.getInstance("X.509");
+                java.security.cert.X509Certificate x509Cert = (java.security.cert.X509Certificate) 
+                    cf.generateCertificate(new java.io.ByteArrayInputStream(certBinaries));
+                java.security.PublicKey publicKey = x509Cert.getPublicKey();
+                certInfo.setPublicKeyAlgorithm(publicKey.getAlgorithm());
+                if (publicKey instanceof java.security.interfaces.RSAPublicKey) {
+                    certInfo.setPublicKeySize(((java.security.interfaces.RSAPublicKey) publicKey).getModulus().bitLength());
+                } else if (publicKey instanceof java.security.interfaces.ECPublicKey) {
+                    certInfo.setPublicKeySize(((java.security.interfaces.ECPublicKey) publicKey).getParams().getOrder().bitLength());
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Public key bilgisi alinamadi: {}", e.getMessage());
+        }
+
         return certInfo;
     }
 
@@ -419,7 +494,7 @@ public class AdvancedSignatureVerificationService {
 
         if (signatureWrapper != null) {
             // Sertifika zinciri
-            details.setCertificateChainValid(!signatureWrapper.isSignatureIntact());
+            details.setCertificateChainValid(signatureWrapper.isTrustedChain());
             
             // Sertifika geçerliliği
             CertificateWrapper signingCert = signatureWrapper.getSigningCertificate();
@@ -440,8 +515,8 @@ public class AdvancedSignatureVerificationService {
             // Cryptographic check
             details.setCryptographicVerificationSuccessful(signatureWrapper.isSignatureIntact());
 
-            // OCSP/CRL - DSS 6.3'te revocation data farklı alınıyor
-            details.setRevocationCheckPerformed(true);
+            // OCSP/CRL - online validation durumuna göre
+            details.setRevocationCheckPerformed(config.isOnlineValidationEnabled());
         }
 
         return details;
@@ -483,7 +558,6 @@ public class AdvancedSignatureVerificationService {
                 case SIG_CRYPTO_FAILURE:
                 case SIG_CONSTRAINTS_FAILURE:
                 case CHAIN_CONSTRAINTS_FAILURE:
-                case CERTIFICATE_CHAIN_GENERAL_FAILURE:
                 case CRYPTO_CONSTRAINTS_FAILURE:
                 case REVOKED:
                 case REVOKED_NO_POE:
@@ -492,6 +566,13 @@ public class AdvancedSignatureVerificationService {
                 case NOT_YET_VALID:
                     errors.add(subIndicationMsg + " (Kritik hata)");
                     logger.error("Critical SubIndication detected: {}", subIndication);
+                    break;
+                case CERTIFICATE_CHAIN_GENERAL_FAILURE:
+                case NO_CERTIFICATE_CHAIN_FOUND:
+                case TRY_LATER:
+                    // Geçici ağ/AIA/OCSP erişim hatası; retry mekanizması tarafından yönetilir
+                    warnings.add(subIndicationMsg + " (Geçici, yeniden denenecek)");
+                    logger.warn("Geçici SubIndication tespit edildi: {}", subIndication);
                     break;
                 default:
                     warnings.add(subIndicationMsg);
@@ -535,6 +616,115 @@ public class AdvancedSignatureVerificationService {
         }
         
         return SignatureType.UNKNOWN;
+    }
+
+    /**
+     * Verilen SubIndication değerinin geçici (transient) bir hatayı işaret
+     * edip etmediğini döner.
+     *
+     * <p>Bu kategorideki SubIndication'lar deterministik bir imza/sertifika
+     * hatası değildir; geçici ağ, AIA, OCSP veya CRL erişim sorunlarından
+     * kaynaklanır ve kısa süre içinde tekrar denendiğinde çözülebilir.</p>
+     *
+     * @param subIndication DSS SubIndication adı (string gösterimi)
+     * @return Geçici hata kategorisinde ise {@code true}
+     */
+    private boolean isTransientSubIndication(String subIndication) {
+        if (subIndication == null) {
+            return false;
+        }
+        // Bu SubIndication değerleri ağ/AIA/OCSP/CRL erişim problemlerinden kaynaklanır.
+        // Deterministik imza/sertifika hatası değildir; kısa süre sonra düzelir.
+        switch (subIndication) {
+            case "NO_CERTIFICATE_CHAIN_FOUND":
+                // Ara sertifika AIA üzerinden indirilemedi
+            case "CERTIFICATE_CHAIN_GENERAL_FAILURE":
+                // Zincir kuruldu ama OCSP/CRL/AIA geçici erişim hatası
+            case "TRY_LATER":
+                // OCSP'nin resmi "şimdi değil, sonra sor" yanıtı
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Bir doğrulama sonucunun yalnızca geçici sebeplerle başarısız olup
+     * olmadığını belirler.
+     *
+     * <p>Sonuçtaki tüm başarısız imzalar transient kategoriye düşüyorsa
+     * {@code true} döner; en az bir imza determinist hata içeriyorsa
+     * yeniden denemenin anlamı yoktur.</p>
+     *
+     * @param result Doğrulama sonucu
+     * @return Yalnızca geçici hatalar içeriyorsa {@code true}
+     */
+    private boolean isTransientResult(VerificationResult result) {
+        if (result == null || result.isValid() || result.getSignatures() == null || result.getSignatures().isEmpty()) {
+            return false;
+        }
+
+        boolean hasTransientSignatureFailure = false;
+
+        for (SignatureInfo signatureInfo : result.getSignatures()) {
+            if (signatureInfo == null || signatureInfo.isValid()) {
+                continue;
+            }
+
+            if (isTransientSubIndication(signatureInfo.getSubIndication())) {
+                hasTransientSignatureFailure = true;
+                continue;
+            }
+
+            return false;
+        }
+
+        return hasTransientSignatureFailure;
+    }
+
+    /**
+     * Verilen istisnanın (ve cause zincirinin) geçici bir ağ hatasından
+     * kaynaklanıp kaynaklanmadığını mesaj içeriğine bakarak belirler.
+     *
+     * <p>Timeout, bağlantı reset, host çözülemedi ve HTTP 502/503/504 gibi
+     * sinyaller transient kabul edilir.</p>
+     *
+     * @param throwable İncelenecek istisna
+     * @return Geçici ağ hatası sezilirse {@code true}
+     */
+    private boolean isTransientException(Throwable throwable) {
+        Throwable current = throwable;
+        while (current != null) {
+            String message = current.getMessage();
+            if (message != null) {
+                String lower = message.toLowerCase(Locale.ROOT);
+                if (lower.contains("timeout")
+                        || lower.contains("timed out")
+                        || lower.contains("connection reset")
+                        || lower.contains("connection refused")
+                        || lower.contains("unknown host")
+                        || lower.contains("503")
+                        || lower.contains("504")
+                        || lower.contains("502")
+                        || lower.contains("temporarily unavailable")) {
+                    return true;
+                }
+            }
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    /**
+     * Yeniden deneme öncesi sabit bir bekleme uygular.
+     * Thread interrupt edilirse interrupt bayrağı yeniden ayarlanır.
+     */
+    private void sleepBeforeRetry() {
+        try {
+            Thread.sleep(TRANSIENT_RETRY_DELAY_MS);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 }
 
