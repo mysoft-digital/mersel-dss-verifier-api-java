@@ -1,9 +1,14 @@
 package io.mersel.dss.verify.api.controllers;
 
 import io.mersel.dss.verify.api.dtos.TimestampVerificationResponseDto;
+import io.mersel.dss.verify.api.models.EnvelopeDocumentResult;
+import io.mersel.dss.verify.api.models.EnvelopeVerificationResult;
+import io.mersel.dss.verify.api.models.StandardBusinessDocument;
 import io.mersel.dss.verify.api.models.VerificationResult;
 import io.mersel.dss.verify.api.models.enums.VerificationLevel;
 import io.mersel.dss.verify.api.services.timestamp.AdvancedTimestampVerificationService;
+import io.mersel.dss.verify.api.services.util.StandardBusinessDocumentExtractor;
+import io.mersel.dss.verify.api.services.util.StringMultipartFile;
 import io.mersel.dss.verify.api.services.verification.AdvancedSignatureVerificationService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -11,6 +16,9 @@ import io.swagger.v3.oas.annotations.media.Content;
 import io.swagger.v3.oas.annotations.media.Schema;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
+
+import java.util.Map;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +45,9 @@ public class UnifiedVerificationController {
 
     @Autowired
     private AdvancedTimestampVerificationService advancedTimestampVerificationService;
+
+    @Autowired
+    private StandardBusinessDocumentExtractor standardBusinessDocumentExtractor;
 
     /**
      * İmza doğrulama - Tüm formatları destekler
@@ -201,6 +212,95 @@ public class UnifiedVerificationController {
 
         logger.info("CAdES verification request");
         return verifySignature(signedDocument, originalDocument, level);
+    }
+
+     /**
+     * XAdES zarf (envelope) imza doğrulama.
+     *
+     * <p>Bir StandardBusinessDocument (SBD) zarfını açar, içindeki her UBL
+     * belgesini ham XML olarak çıkarır ve XAdES imzasını ayrı ayrı doğrular.
+     * Tüm XAdES seviyeleri desteklenir: BES, EPES, T, C, X, XL, A.</p>
+     *
+     * <p>Yanıtta her belge için ayrı bir {@link EnvelopeDocumentResult} döner
+     * ve genel {@code valid} yalnızca bütün belgeler geçerli olduğunda
+     * {@code true} olur.</p>
+     *
+     * @param envelopeDocument SBD zarf XML dosyası (multipart)
+     * @param level Doğrulama seviyesi: {@code SIMPLE} veya {@code COMPREHENSIVE}
+     * @return Zarfın ve içindeki belgelerin doğrulama sonucu
+     */
+    @PostMapping(value = "/xades/envelope", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @Operation(
+        summary = "XAdES zarf (envelope) imza doğrulama",
+        description = "StandardBusinessDocument (SBD) zarfı içindeki tüm XAdES imzalı belgeleri doğrular. " +
+                  "Her belge için ayrı doğrulama sonucu döner. Tüm XAdES seviyelerini destekler: " +
+                  "BES, EPES, T, C, X, XL, A.",
+        responses = {
+            @ApiResponse(
+                responseCode = "200",
+                description = "Doğrulama tamamlandı",
+                content = @Content(schema = @Schema(implementation = EnvelopeVerificationResult.class))
+            )
+        }
+    )
+    public ResponseEntity<EnvelopeVerificationResult> verifyXAdESEnvelope(
+            @RequestParam("envelopeDocument") MultipartFile envelopeDocument,
+            @RequestParam(value = "level", defaultValue = "SIMPLE") String level) {
+
+        logger.info("XAdES zarf doğrulama isteği alındı. Dosya: {}", envelopeDocument.getOriginalFilename());
+
+        StandardBusinessDocument sbd = standardBusinessDocumentExtractor.extractFromMultipart(envelopeDocument);
+        VerificationLevel verificationLevel = parseVerificationLevel(level);
+
+        EnvelopeVerificationResult envelopeResult = new EnvelopeVerificationResult();
+
+        for (Map.Entry<String, String> entry : sbd.getDocumentXmls().entrySet()) {
+            String uuid = entry.getKey();
+            String xml = entry.getValue();
+
+            logger.debug("Zarf içindeki belge doğrulanıyor. InstanceIdentifier={}, UUID={}",
+                    sbd.getInstanceIdentifier(), uuid);
+
+            EnvelopeDocumentResult docWrapper = new EnvelopeDocumentResult();
+            docWrapper.setUUID(uuid);
+            docWrapper.setEnvelopeInstanceIdentifier(sbd.getInstanceIdentifier());
+            docWrapper.setDocumentType(sbd.getDocumentType());
+
+            try {
+                MultipartFile signedDocument = new StringMultipartFile(
+                        "signedDocument",
+                        uuid + ".xml",
+                        MediaType.APPLICATION_XML_VALUE,
+                        xml
+                );
+
+                VerificationResult docResult = advancedSignatureVerificationService.verifySignature(
+                        signedDocument,
+                        null,
+                        verificationLevel
+                );
+
+                docWrapper.setVerification(docResult);
+            } catch (Exception ex) {
+                logger.error("Zarf içindeki belge doğrulanırken istisna oluştu. InstanceIdentifier={}, UUID={}",
+                        sbd.getInstanceIdentifier(), uuid, ex);
+
+                VerificationResult errorResult = new VerificationResult();
+                errorResult.setValid(false);
+                errorResult.addError("Zarf belgesi doğrulanırken istisna oluştu. Hata=" + ex.getMessage());
+
+                docWrapper.setVerification(errorResult);
+            }
+
+            envelopeResult.getDocuments().add(docWrapper);
+        }
+
+        boolean allValid = !envelopeResult.getDocuments().isEmpty()
+                && envelopeResult.getDocuments().stream()
+                        .allMatch(d -> d.getVerification() != null && d.getVerification().isValid());
+        envelopeResult.setValid(allValid);
+
+        return ResponseEntity.ok(envelopeResult);
     }
 
     /**
