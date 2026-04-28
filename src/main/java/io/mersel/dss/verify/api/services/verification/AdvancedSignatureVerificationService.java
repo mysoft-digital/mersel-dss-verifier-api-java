@@ -25,6 +25,7 @@ import io.mersel.dss.verify.api.models.*;
 import io.mersel.dss.verify.api.models.enums.SignatureType;
 import io.mersel.dss.verify.api.models.enums.VerificationLevel;
 import io.mersel.dss.verify.api.services.certificate.KamusmRootCertificateService;
+import io.mersel.dss.verify.api.services.util.EcdsaSignatureConverter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -69,7 +70,13 @@ public class AdvancedSignatureVerificationService {
         try {
             // Dokümanı oku
             byte[] signedBytes = signedDocument.getBytes();
-            DSSDocument document = new InMemoryDocument(signedBytes, signedDocument.getOriginalFilename());
+
+            // ECDSA DER→P1363 format dönüşümü (Türk ESHS uyumluluğu)
+            String filename = signedDocument.getOriginalFilename();
+            if (filename != null && (filename.toLowerCase().endsWith(".xml") || filename.toLowerCase().endsWith(".xades"))) {
+                signedBytes = EcdsaSignatureConverter.convertEcdsaSignatures(signedBytes);
+            }
+            DSSDocument document = new InMemoryDocument(signedBytes, filename);
 
             // Orijinal doküman varsa (detached signature için)
             List<DSSDocument> detachedContents = new ArrayList<>();
